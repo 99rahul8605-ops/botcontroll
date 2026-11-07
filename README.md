@@ -122,3 +122,20 @@ The earlier builds still had the old blocking code path. This build was verified
 - `BROADCAST complete ...`
 
 If the job crashes, logs show `JOB failed key=...` with the traceback.
+
+
+## Custom broadcasts (new)
+
+In the master bot: **My Bots → select bot → ✉️ Custom Broadcast**. Send one text,
+photo, video, document, audio, voice, animation, sticker, or video note, then confirm.
+Text/caption entities (bold, italic, links etc.) are retained using Telegram entities.
+Media is downloaded from the master bot and uploaded with the selected managed bot;
+its returned file ID is reused for the remaining recipients.
+
+A live progress message shows sent, blocked, failed, and percent complete, with
+Cancel and Refresh controls. `/status` and the bot's Live Status also show jobs.
+Scheduled migration broadcasts remain unchanged and run separately.
+
+Limitations: one message at a time (no media albums), no copied inline keyboards;
+media must be downloadable through Telegram's Bot API. Pending messages and live
+progress are stored in process memory and are not resumed after a restart.

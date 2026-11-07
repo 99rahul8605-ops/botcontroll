@@ -1,6 +1,9 @@
 import os
 import asyncio
 import logging
+import tempfile
+import shutil
+from pathlib import Path
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -566,7 +569,7 @@ async def start_managed(cfg):
     start_import_job(info.id)
 
 async def stop_managed(bot_id):
-    for kind in ("broadcast", "import"):
+    for kind in ("broadcast", "custom", "import"):
         task = jobs.get(f"{kind}:{bot_id}")
         if task and not task.done(): task.cancel()
     app = running.pop(bot_id, None); configs.pop(bot_id, None)
@@ -637,6 +640,190 @@ async def broadcast_bot(bot_id):
     log.info("BROADCAST complete bot_id=%s sent=%s blocked=%s failed=%s",bot_id,sent,blocked,failed)
     return sent,blocked,failed
 
+# Custom broadcasts are independent of the scheduled migration broadcasts.
+# Bot API file_ids are bot-specific, so media is uploaded once with the managed bot.
+CUSTOM_MEDIA_TYPES = ("photo", "video", "document", "animation", "audio", "voice", "video_note", "sticker")
+
+def custom_kind(message):
+    if message.text is not None: return "text"
+    return next((kind for kind in CUSTOM_MEDIA_TYPES if getattr(message, kind, None)), None)
+
+def custom_file(message, kind):
+    obj = getattr(message, kind)
+    return obj[-1] if kind == "photo" else obj
+
+def custom_payload(message, kind):
+    if kind == "text":
+        return {"text": message.text, "entities": message.entities or None}
+    kw = {}
+    if kind in ("photo", "video", "document", "animation", "audio", "voice"):
+        kw.update(caption=message.caption, caption_entities=message.caption_entities or None)
+    if kind in ("photo", "video", "animation"):
+        kw["has_spoiler"] = bool(getattr(message, "has_media_spoiler", False))
+    if kind == "video":
+        kw.update(supports_streaming=True, duration=message.video.duration,
+                  width=message.video.width, height=message.video.height)
+    if kind == "audio":
+        kw.update(duration=message.audio.duration,
+                  performer=message.audio.performer, title=message.audio.title)
+    if kind == "voice": kw["duration"] = message.voice.duration
+    if kind == "video_note":
+        kw.update(duration=message.video_note.duration, length=message.video_note.length)
+    if kind == "document": kw["disable_content_type_detection"] = False
+    return kw
+
+def sent_file_id(sent_message, kind):
+    obj = custom_file(sent_message, kind)
+    return obj.file_id
+
+async def custom_send(bot, chat_id, kind, payload, file_ref=None):
+    if kind == "text":
+        return await bot.send_message(chat_id=chat_id, **payload)
+    methods = {"photo": ("send_photo", "photo"), "video": ("send_video", "video"),
+               "document": ("send_document", "document"), "animation": ("send_animation", "animation"),
+               "audio": ("send_audio", "audio"), "voice": ("send_voice", "voice"),
+               "video_note": ("send_video_note", "video_note"), "sticker": ("send_sticker", "sticker")}
+    method, arg = methods[kind]
+    return await getattr(bot, method)(chat_id=chat_id, **{arg: file_ref}, **payload)
+
+async def custom_one(bot, chat_id, kind, payload, ref):
+    for attempt in range(3):
+        try:
+            result = await custom_send(bot, chat_id, kind, payload, ref)
+            return "sent", result
+        except RetryAfter as e:
+            if attempt == 2: break
+            await asyncio.sleep(min(float(e.retry_after) + 1, 60))
+        except Forbidden:
+            return "blocked", None
+        except (BadRequest, NetworkError) as e:
+            if isinstance(e, BadRequest): return "failed", None
+            if attempt == 2: break
+            await asyncio.sleep(2 * (attempt + 1))
+        except Exception as e:
+            log.warning("CUSTOM send failed bot=%s chat=%s err=%s", bot.id, chat_id, e)
+            break
+    return "failed", None
+
+def custom_progress_text(bot_id, status):
+    done = status.get("done", 0); total = status.get("total", 0)
+    percent = (100 * done // total) if total else 0
+    return (f"📨 Custom Broadcast — bot {bot_id}\n"
+            f"Status: {status.get('state', 'starting')}\n"
+            f"📊 {done}/{total} ({percent}%)\n"
+            f"✅ Sent: {status.get('sent', 0)}\n"
+            f"🚫 Blocked: {status.get('blocked', 0)}\n"
+            f"❌ Failed: {status.get('failed', 0)}")
+
+async def custom_broadcast_job(bot_id, message, progress_chat_id):
+    app = running.get(bot_id)
+    if not app: raise RuntimeError("Managed bot is not running")
+    kind = custom_kind(message)
+    if not kind: raise ValueError("Unsupported message type")
+    key = f"custom:{bot_id}"
+    ids = await asyncio.to_thread(_load_broadcast_ids, bot_id)
+    st = job_status[key]
+    st.update(state="running", total=len(ids), started_at=datetime.utcnow())
+    progress = None
+    last_progress = 0.0
+    async def notify(force=False):
+        nonlocal progress, last_progress
+        now = asyncio.get_running_loop().time()
+        if not force and now - last_progress < 3: return
+        last_progress = now
+        txt = custom_progress_text(bot_id, st)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Cancel Broadcast", callback_data=f"ccancel:{bot_id}")],
+                                   [InlineKeyboardButton("🔄 Refresh", callback_data=f"cstatus:{bot_id}")]])
+        try:
+            if progress is None:
+                progress = await master_bot_ref.send_message(progress_chat_id, txt, reply_markup=kb)
+            else:
+                await progress.edit_text(txt, reply_markup=kb)
+        except BadRequest: pass
+        except Exception as e: log.warning("Progress update failed: %s", e)
+    local_path = None
+    temp_dir = None
+    try:
+        await notify(True)
+        payload = custom_payload(message, kind)
+        file_ref = None
+        if kind != "text" and ids:
+            file = await master_bot_ref.get_file(custom_file(message, kind).file_id)
+            original_name = Path(getattr(custom_file(message, kind), "file_name", "") or "media.bin").name
+            temp_dir = tempfile.mkdtemp(prefix="custom_bc_")
+            local_path = str(Path(temp_dir) / original_name)
+            await file.download_to_drive(custom_path=local_path)
+            file_ref = local_path
+        sent = blocked = failed = done = 0
+        # First successful upload returns a managed-bot-specific file_id.
+        # Retain it so remaining recipients do not require separate uploads.
+        if ids and kind != "text":
+            first_index = 0
+            for i, cid in enumerate(ids):
+                with open(local_path, "rb") as fh:
+                    result, delivered = await custom_one(app.bot, cid, kind, payload, fh)
+                first_index = i + 1
+                await asyncio.to_thread(_save_broadcast_results, bot_id, [(cid, result)])
+                done += 1
+                if result == "sent":
+                    sent += 1
+                    file_ref = sent_file_id(delivered, kind)
+                elif result == "blocked": blocked += 1
+                else: failed += 1
+                st.update(done=done, sent=sent, blocked=blocked, failed=failed)
+                await notify()
+                if result == "sent": break
+            ids = ids[first_index:]
+        sem = asyncio.Semaphore(BROADCAST_CONCURRENCY)
+        async def one(cid):
+            async with sem:
+                result, _ = await custom_one(app.bot, cid, kind, payload, file_ref)
+                return cid, result
+        chunk_size = max(20, BROADCAST_CONCURRENCY * 5)
+        for off in range(0, len(ids), chunk_size):
+            results = await asyncio.gather(*(one(cid) for cid in ids[off:off + chunk_size]))
+            await asyncio.to_thread(_save_broadcast_results, bot_id, results)
+            for cid, result in results:
+                done += 1
+                if result == "sent": sent += 1
+                elif result == "blocked": blocked += 1
+                else: failed += 1
+            st.update(done=done, sent=sent, blocked=blocked, failed=failed)
+            await notify()
+        st["state"] = "done"
+        await notify(True)
+        return sent, blocked, failed
+    except asyncio.CancelledError:
+        st["state"] = "cancelled"
+        await notify(True)
+        raise
+    except Exception:
+        st["state"] = "error"
+        await notify(True)
+        raise
+    finally:
+        if temp_dir:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+master_bot_ref = None
+
+async def custom_message_input(update, context):
+    if not is_admin(update): return
+    bot_id = context.user_data.get("custom_waiting")
+    if not bot_id: return
+    if update.message.text and update.message.text.strip() == "/cancel":
+        context.user_data.pop("custom_waiting", None)
+        await update.message.reply_text("✅ Custom broadcast cancelled before sending.")
+        return
+    msg = update.message
+    if not custom_kind(msg) or msg.media_group_id:
+        await msg.reply_text("Send one text, photo, video, document, audio, voice, animation, sticker or video note. Albums are not supported in this mode.")
+        return
+    context.user_data.pop("custom_waiting", None)
+    context.user_data["custom_pending"] = (bot_id, msg)
+    await msg.reply_text("📨 Message received. Formatting/caption will be preserved.\n\nConfirm broadcast to ALL active private users of this bot?",
+                         reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Send Now", callback_data=f"cconfirm:{bot_id}"), InlineKeyboardButton("❌ Discard", callback_data="cdiscard")]]))
+
 async def import_job(bot_id):
     cfg=await asyncio.to_thread(db.bot_configs.find_one,{"bot_id":bot_id})
     if not cfg: raise RuntimeError("Bot config not found")
@@ -682,6 +869,8 @@ def format_job_status(bot_id):
             r=b.get("result") or (0,0,0); parts.append(f"✅ Last broadcast complete\nSent: {r[0]} | Blocked: {r[1]} | Failed: {r[2]}")
         elif s=="error": parts.append(f"❌ Broadcast error: {b.get('error','unknown')}")
         elif s=="cancelled": parts.append("🛑 Broadcast cancelled")
+    custom=job_status.get(f"custom:{bot_id}")
+    if custom: parts.append(custom_progress_text(bot_id,custom))
     imp=job_status.get(f"import:{bot_id}")
     if imp:
         s=imp.get("state","?")
@@ -692,7 +881,7 @@ def format_job_status(bot_id):
     return "\n\n".join(parts) if parts else "⚪ No job started yet"
 
 def bot_menu_markup(bot_id):
-    return InlineKeyboardMarkup([[InlineKeyboardButton("📣 Broadcast",callback_data=f"bc:{bot_id}"),InlineKeyboardButton("📊 Live Status",callback_data=f"status:{bot_id}")],[InlineKeyboardButton("📥 Re-import",callback_data=f"imp:{bot_id}"),InlineKeyboardButton("🔄 Refresh",callback_data=f"bot:{bot_id}")],[InlineKeyboardButton("🛑 Stop",callback_data=f"stop:{bot_id}"),InlineKeyboardButton("🗑 Remove",callback_data=f"rm:{bot_id}")],[InlineKeyboardButton("⬅️ Back",callback_data="list")]])
+    return InlineKeyboardMarkup([[InlineKeyboardButton("📣 Broadcast",callback_data=f"bc:{bot_id}"),InlineKeyboardButton("✉️ Custom Broadcast",callback_data=f"custom:{bot_id}")],[InlineKeyboardButton("📊 Live Status",callback_data=f"status:{bot_id}")],[InlineKeyboardButton("📥 Re-import",callback_data=f"imp:{bot_id}"),InlineKeyboardButton("🔄 Refresh",callback_data=f"bot:{bot_id}")],[InlineKeyboardButton("🛑 Stop",callback_data=f"stop:{bot_id}"),InlineKeyboardButton("🗑 Remove",callback_data=f"rm:{bot_id}")],[InlineKeyboardButton("⬅️ Back",callback_data="list")]])
 
 async def render_bot_page(q,bot_id):
     cfg=await asyncio.to_thread(db.bot_configs.find_one,{"bot_id":bot_id})
@@ -733,6 +922,40 @@ async def menu_callback(update, context):
             if start_broadcast_job(bot_id): started+=1
             else: already+=1
         await q.edit_message_text(f"📣 Broadcast jobs scheduled.\n\nStarted: {started}\nAlready running: {already}\n\nMy Bots → bot → 📊 Live Status",reply_markup=panel()); return
+    if data == "cdiscard":
+        context.user_data.pop("custom_pending", None)
+        await q.edit_message_text("❌ Custom broadcast discarded.", reply_markup=panel()); return
+    if data.startswith("custom:"):
+        bot_id = int(data.split(":", 1)[1])
+        if bot_id not in running:
+            await q.edit_message_text("❌ Bot is stopped. Reload it first.", reply_markup=panel()); return
+        context.user_data["custom_waiting"] = bot_id
+        context.user_data.pop("custom_pending", None)
+        await q.edit_message_text("✉️ Send the exact message you want to broadcast to this chat now.\n\nText formatting, links, captions, and supported single-file media will be kept.\n/cancel to abort."); return
+    if data.startswith("cconfirm:"):
+        bot_id = int(data.split(":", 1)[1]); pending = context.user_data.get("custom_pending")
+        if not pending or pending[0] != bot_id:
+            await q.edit_message_text("⚠️ No pending message. Start a new custom broadcast.", reply_markup=panel()); return
+        if bot_id not in running:
+            await q.edit_message_text("❌ Bot is stopped.", reply_markup=panel()); return
+        key = f"custom:{bot_id}"
+        if jobs.get(key) and not jobs[key].done():
+            await q.edit_message_text("⚠️ A custom broadcast is already running.", reply_markup=panel()); return
+        msg = pending[1]
+        context.user_data.pop("custom_pending", None)
+        ok = _start_job(key, lambda: custom_broadcast_job(bot_id, msg, q.message.chat_id),
+                        {"state":"starting", "done":0,"total":0,"sent":0,"blocked":0,"failed":0})
+        await q.edit_message_text("✅ Custom broadcast started. Live progress will appear here." if ok else "⚠️ Already running.", reply_markup=panel()); return
+    if data.startswith("cstatus:"):
+        bot_id = int(data.split(":", 1)[1]); st = job_status.get(f"custom:{bot_id}", {"state":"not started"})
+        await q.message.reply_text(custom_progress_text(bot_id, st), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🛑 Cancel", callback_data=f"ccancel:{bot_id}")]])); return
+    if data.startswith("ccancel:"):
+        bot_id = int(data.split(":", 1)[1]); task = jobs.get(f"custom:{bot_id}")
+        if task and not task.done():
+            task.cancel()
+            await q.message.reply_text("🛑 Cancel requested. Already sent messages cannot be recalled.")
+        else: await q.message.reply_text("No active custom broadcast.")
+        return
     if data.startswith("bot:") or data.startswith("status:"):
         await render_bot_page(q,int(data.split(":",1)[1])); return
     if ":" not in data:
@@ -803,7 +1026,7 @@ async def status_cmd(update, context):
 
 
 async def main():
-    global mongo, db
+    global mongo, db, master_bot_ref
 
     if not MASTER_BOT_TOKEN:
         raise RuntimeError("MASTER_BOT_TOKEN missing")
@@ -834,6 +1057,7 @@ async def main():
     await start_web()
 
     master = Application.builder().token(MASTER_BOT_TOKEN).build()
+    master_bot_ref = master.bot
 
     add_conv = ConversationHandler(
         entry_points=[
@@ -880,10 +1104,12 @@ async def main():
     master.add_handler(CommandHandler("start", start_cmd))
     master.add_handler(CommandHandler("status", status_cmd))
     master.add_handler(add_conv)
+    master.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, custom_message_input))
+    master.add_handler(CommandHandler("cancel", custom_message_input))
     master.add_handler(
         CallbackQueryHandler(
             menu_callback,
-            pattern=r"^(panel|list|reload|broadcast_all|bot:\d+|status:\d+|bc:\d+|imp:\d+|stop:\d+|rm:\d+)$",
+            pattern=r"^(panel|list|reload|broadcast_all|bot:\d+|status:\d+|bc:\d+|custom:\d+|cconfirm:\d+|cdiscard|cstatus:\d+|ccancel:\d+|imp:\d+|stop:\d+|rm:\d+)$",
         )
     )
 
