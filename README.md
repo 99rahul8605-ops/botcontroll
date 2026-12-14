@@ -134,6 +134,31 @@ its returned file ID is reused for the remaining recipients.
 
 A live progress message shows sent, blocked, failed, and percent complete, with
 Cancel and Refresh controls. `/status` and the bot's Live Status also show jobs.
+
+
+## Sudo users (new)
+
+By default only `ADMIN_USER_ID` (the owner) can use the master bot. The owner can
+now grant the same full access (add/remove bots, broadcast, custom broadcast,
+re-import, stop/reload, everything) to other Telegram user IDs, without sharing
+the owner's own account.
+
+Owner-only commands:
+
+- `/addsudo <user_id>` — grant a user full access.
+- `/delsudo <user_id>` — revoke a user's access.
+- `/sudolist` — list current sudo users (same as the **👑 Sudo Users** panel button).
+
+Only the owner (`ADMIN_USER_ID`) can run these three commands or use the
+**👑 Sudo Users** button — a sudo user who tries gets "⛔ Sirf owner sudo users
+manage kar sakta hai." Sudo users themselves get every other button (Add Bot,
+My Bots, Broadcast All, Reload, per-bot Broadcast/Custom Broadcast/Re-import/
+Stop/Remove, etc.) — i.e. everything `is_admin` guards.
+
+Sudo user IDs are stored in Mongo (`db.sudo_users`), loaded into memory on
+startup, so they persist across restarts/redeploys without any env var change.
+To find a user's numeric Telegram ID, have them message `@userinfobot` (or
+similar) and send you the number.
 Scheduled migration broadcasts remain unchanged and run separately.
 
 Limitations: one message at a time (no media albums), no copied inline keyboards;

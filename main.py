@@ -61,9 +61,20 @@ job_status = {}
 BROADCAST_CONCURRENCY = max(1, int(os.getenv("BROADCAST_CONCURRENCY", "5")))
 IMPORT_BATCH_SIZE = max(100, int(os.getenv("IMPORT_BATCH_SIZE", "1000")))
 
+sudo_users = set()  # extra admin user_ids, persisted in db.sudo_users, loaded at startup
+
+
+def is_owner(update: Update) -> bool:
+    """Only the original ADMIN_USER_ID — used to manage sudo users."""
+    return bool(update.effective_user and update.effective_user.id == ADMIN_USER_ID)
+
 
 def is_admin(update: Update) -> bool:
-    return bool(update.effective_user and update.effective_user.id == ADMIN_USER_ID)
+    """Owner OR any sudo user — used everywhere else (panel, broadcast, add bot, etc.)."""
+    uid = update.effective_user.id if update.effective_user else None
+    if uid is None:
+        return False
+    return uid == ADMIN_USER_ID or uid in sudo_users
 
 
 def panel():
@@ -75,6 +86,9 @@ def panel():
         [
             InlineKeyboardButton("📣 Broadcast All", callback_data="broadcast_all"),
             InlineKeyboardButton("🔄 Reload", callback_data="reload"),
+        ],
+        [
+            InlineKeyboardButton("👑 Sudo Users (owner)", callback_data="sudo_menu"),
         ],
     ])
 
@@ -169,6 +183,74 @@ async def start_cmd(update, context):
         "🛠 Telegram Migration Master",
         reply_markup=panel(),
     )
+
+
+def sudo_menu_markup():
+    rows = []
+    for uid in sorted(sudo_users):
+        rows.append([InlineKeyboardButton(f"❌ Remove {uid}", callback_data=f"sudorm:{uid}")])
+    rows.append([InlineKeyboardButton("⬅️ Back", callback_data="panel")])
+    return InlineKeyboardMarkup(rows)
+
+
+def sudo_menu_text():
+    if not sudo_users:
+        lines = ["👑 Sudo Users\n", "Abhi koi sudo user nahi hai."]
+    else:
+        lines = ["👑 Sudo Users\n"] + [f"• {uid}" for uid in sorted(sudo_users)]
+    lines.append(
+        "\nAdd karne ke liye:\n/addsudo <user_id>\n\nRemove karne ke liye:\n/delsudo <user_id>"
+    )
+    return "\n".join(lines)
+
+
+async def sudo_list_cmd(update, context):
+    if not is_owner(update):
+        return
+    await update.message.reply_text(sudo_menu_text(), reply_markup=sudo_menu_markup())
+
+
+async def addsudo_cmd(update, context):
+    if not is_owner(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /addsudo <user_id>")
+        return
+    try:
+        uid = int(context.args[0].strip())
+    except ValueError:
+        await update.message.reply_text("❌ user_id numeric hona chahiye.")
+        return
+    if uid == ADMIN_USER_ID:
+        await update.message.reply_text("ℹ️ Ye already owner hai.")
+        return
+    sudo_users.add(uid)
+    await asyncio.to_thread(
+        db.sudo_users.update_one,
+        {"user_id": uid},
+        {"$set": {"user_id": uid, "added_at": datetime.utcnow()}},
+        upsert=True,
+    )
+    await update.message.reply_text(
+        f"✅ {uid} ab sudo user hai.\nIske paas ab full access hai: broadcast, add/remove bot, sab kuch.",
+        reply_markup=sudo_menu_markup(),
+    )
+
+
+async def delsudo_cmd(update, context):
+    if not is_owner(update):
+        return
+    if not context.args:
+        await update.message.reply_text("Usage: /delsudo <user_id>")
+        return
+    try:
+        uid = int(context.args[0].strip())
+    except ValueError:
+        await update.message.reply_text("❌ user_id numeric hona chahiye.")
+        return
+    sudo_users.discard(uid)
+    await asyncio.to_thread(db.sudo_users.delete_one, {"user_id": uid})
+    await update.message.reply_text(f"🗑 {uid} sudo list se hata diya gaya.", reply_markup=sudo_menu_markup())
 
 
 async def add_start(update, context):
@@ -903,6 +985,17 @@ async def menu_callback(update, context):
     log.info("MASTER callback user=%s data=%s",update.effective_user.id,data)
     if data=="panel":
         await q.edit_message_text("🛠 Telegram Migration Master",reply_markup=panel()); return
+    if data=="sudo_menu":
+        if not is_owner(update):
+            await q.edit_message_text("⛔ Sirf owner sudo users manage kar sakta hai.",reply_markup=panel()); return
+        await q.edit_message_text(sudo_menu_text(),reply_markup=sudo_menu_markup()); return
+    if data.startswith("sudorm:"):
+        if not is_owner(update):
+            await q.edit_message_text("⛔ Sirf owner sudo users manage kar sakta hai.",reply_markup=panel()); return
+        uid=int(data.split(":",1)[1])
+        sudo_users.discard(uid)
+        await asyncio.to_thread(db.sudo_users.delete_one,{"user_id":uid})
+        await q.edit_message_text(f"🗑 {uid} sudo list se hata diya gaya.\n\n{sudo_menu_text()}",reply_markup=sudo_menu_markup()); return
     if data=="list":
         bots=await asyncio.to_thread(lambda:list(db.bot_configs.find({}).sort("created_at",1)))
         if not bots: await q.edit_message_text("Abhi koi bot add nahi hai.",reply_markup=panel()); return
@@ -1047,6 +1140,11 @@ async def main():
         unique=True,
     )
     db.bot_configs.create_index("bot_id", unique=True)
+    db.sudo_users.create_index("user_id", unique=True)
+
+    sudo_docs = await asyncio.to_thread(lambda: list(db.sudo_users.find({})))
+    sudo_users.update(d["user_id"] for d in sudo_docs if "user_id" in d)
+    log.info("SUDO users loaded: %s", sorted(sudo_users))
 
     # Safety cleanup for older versions that may have imported group/channel IDs.
     db.users.update_many(
@@ -1103,13 +1201,16 @@ async def main():
 
     master.add_handler(CommandHandler("start", start_cmd))
     master.add_handler(CommandHandler("status", status_cmd))
+    master.add_handler(CommandHandler("addsudo", addsudo_cmd))
+    master.add_handler(CommandHandler("delsudo", delsudo_cmd))
+    master.add_handler(CommandHandler("sudolist", sudo_list_cmd))
     master.add_handler(add_conv)
     master.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, custom_message_input))
     master.add_handler(CommandHandler("cancel", custom_message_input))
     master.add_handler(
         CallbackQueryHandler(
             menu_callback,
-            pattern=r"^(panel|list|reload|broadcast_all|bot:\d+|status:\d+|bc:\d+|custom:\d+|cconfirm:\d+|cdiscard|cstatus:\d+|ccancel:\d+|imp:\d+|stop:\d+|rm:\d+)$",
+            pattern=r"^(panel|list|reload|broadcast_all|bot:\d+|status:\d+|bc:\d+|custom:\d+|cconfirm:\d+|cdiscard|cstatus:\d+|ccancel:\d+|imp:\d+|stop:\d+|rm:\d+|sudo_menu|sudorm:\d+)$",
         )
     )
 
